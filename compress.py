@@ -81,11 +81,41 @@ if mode == '-c':
     total_freqs = len(r)
     kept_freqs = math.ceil(total_freqs * TOP_PERCENT)
 
-    r = r[:kept_freqs]
-    g = g[:kept_freqs]
-    b = b[:kept_freqs]
-    
+    r_kept = []
+    r_n = 0
+    g_kept = []
+    g_n = 0
+    b_kept = []
+    b_n = 0
 
+    print('[Compress] Selecting top frequencies')
+
+    r_top_freqs = sorted(list(map(lambda c: abs(c), r)))[-kept_freqs:]
+    g_top_freqs = sorted(list(map(lambda c: abs(c), g)))[-kept_freqs:]
+    b_top_freqs = sorted(list(map(lambda c: abs(c), b)))[-kept_freqs:]
+
+    r_range = (r_top_freqs[0], r_top_freqs[-1])
+    g_range = (g_top_freqs[0], g_top_freqs[-1])
+    b_range = (b_top_freqs[0], b_top_freqs[-1])
+
+    for i, (cr, cg, cb) in enumerate(zip(r, g, b)):
+        print(f'[Compress] Checking frequency {i}/{kept_freqs}', end='\r')
+        if r_range[0] <= abs(cr) <= r_range[1] and r_n != kept_freqs:
+            r_kept.append((i, cr))
+            r_n += 1
+
+        if g_range[0] <= abs(cg) <= g_range[1] and g_n != kept_freqs:
+            g_kept.append((i, cg))
+            g_n += 1
+
+        if b_range[0] <= abs(cb) <= b_range[1] and b_n != kept_freqs:
+            b_kept.append((i, cb))
+            b_n += 1
+
+        if r_n == kept_freqs and g_n == kept_freqs and b_n == kept_freqs:
+            break
+           
+    print('\n[Compress] Saving file')
 
     with open(new_file, 'wb') as nf:
         nf.write(b'IMGX')
@@ -93,7 +123,8 @@ if mode == '-c':
         nf.write(height.to_bytes(3, byteorder='little', signed=False))
         nf.write(total_freqs.to_bytes(3, byteorder='little', signed=False))
 
-        for c in r + g + b:
+        for i, c in r_kept + g_kept + b_kept:
+            nf.write(i.to_bytes(3, byteorder='little', signed=False))
             c_bytes = struct.pack('<ff', c.real, c.imag)
             nf.write(c_bytes)
 
@@ -106,6 +137,7 @@ elif mode == '-d':
 
     width = 0
     height = 0
+    original_size = 0
 
     new_file = file.split('.')[0] + '.bmp'
 
@@ -119,8 +151,16 @@ elif mode == '-d':
         width = int.from_bytes(width, byteorder='little', signed=False)
         height = of.read(3)
         height = int.from_bytes(height, byteorder='little', signed=False)
+
+        original_size = width * height
+
         total_freqs = of.read(3)
         total_freqs = int.from_bytes(total_freqs, byteorder='little', signed=False)
+
+        r = [0 for i in range(total_freqs)]
+        g = [0 for i in range(total_freqs)]
+        b = [0 for i in range(total_freqs)]
+
 
         vals_n = math.ceil(total_freqs * TOP_PERCENT)
 
@@ -129,25 +169,19 @@ elif mode == '-d':
 
         for j in range(3):
             for i in range(vals_n):
+                idx = of.read(3)
+                idx = int.from_bytes(idx, byteorder='little', signed=False)
                 val = of.read(8)
                 val = struct.unpack('<ff', val)
                 val = complex(val[0], val[1])
 
                 if j == 0:
-                    r.append(val)
+                    r[idx] = val
                 elif j == 1:
-                    g.append(val)
+                    g[idx] = val
                 else:
-                    b.append(val)
+                    b[idx] = val
 
-    original_size = width * height
-
-    print('[Decompress] Filling in the missing frequencies')
-    while len(r) < original_size:
-        r.append(0)
-        g.append(0)
-        b.append(0)
-        
     print('[Decompress] Calculating for R channel')
     r = fft(r, True)[:original_size]
     print('[Decompress] Calculating for G channel')
