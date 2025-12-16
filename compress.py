@@ -4,10 +4,24 @@ from PIL import Image
 import numpy as np
 import sys
 import struct
+import os
 
 # Compression rate. It's the percent of the top frequencies that will be saved.
 TOP_PERCENT = 0.1
 QUANT = 32767 
+
+def is_redundant(idx, p_H, p_W):
+    row_idx = idx//p_W
+    col_idx = idx % p_W
+
+    if row_idx > p_H/2:
+        return True
+    
+    if row_idx == p_H/2 and col_idx > p_W/2:
+        return True
+
+    return False
+
 
 def pad2d(a):
     H, W = a.shape
@@ -131,6 +145,10 @@ if mode == '-c':
 
     for i, (cr, cg, cb) in enumerate(zip(r, g, b)):
         print(f'[Compress] Checking frequency {i}/{kept_freqs}', end='\r')
+
+        if is_redundant(i, p_H, p_W):
+            continue
+
         if r_range[0] <= abs(cr) <= r_range[1] and r_n != kept_freqs:
             r_kept.append((i, cr))
             r_n += 1
@@ -146,6 +164,18 @@ if mode == '-c':
         if r_n == kept_freqs and g_n == kept_freqs and b_n == kept_freqs:
             break
            
+    
+    r_max = np.max(np.abs(r_freq))
+    g_max = np.max(np.abs(g_freq))
+    b_max = np.max(np.abs(b_freq))
+
+    r_len = r_n
+
+    # Quantization factors
+    r_qf = float(QUANT/r_max)
+    g_qf = float(QUANT/g_max)
+    b_qf = float(QUANT/b_max)
+
     print('\n[Compress] Saving file')
 
     with open(new_file, 'wb') as nf:
@@ -154,9 +184,30 @@ if mode == '-c':
         nf.write(height.to_bytes(3, byteorder='little', signed=False))
         nf.write(total_freqs.to_bytes(3, byteorder='little', signed=False))
 
-        for i, c in r_kept + g_kept + b_kept:
+        r_qfb = struct.pack('<f', r_qf)
+        g_qfb = struct.pack('<f', g_qf)
+        b_qfb = struct.pack('<f', b_qf)
+
+        nf.write(r_qfb)
+        nf.write(g_qfb)
+        nf.write(b_qfb)
+
+        r_dc = r[0]
+        g_dc = g[0]
+        b_dc = b[0]
+
+        rgb_dcb = struct.pack('<ffffff', r_dc.real, r_dc.imag, g_dc.real, g_dc.imag, b_dc.real, b_dc.imag)
+        nf.write(rgb_dcb)
+
+        qf = r_qf
+        for idx, (i, c) in enumerate(r_kept + g_kept + b_kept):
+            if r_len <= idx < 2*r_len:
+                qf = g_qf
+            elif 2*r_len <= idx:
+                qf = b_qf
+
             nf.write(i.to_bytes(3, byteorder='little', signed=False))
-            c_bytes = struct.pack('<hh', int(c.real/QUANT), int(c.imag/QUANT))
+            c_bytes = struct.pack('<hh', int(c.real*qf), int(c.imag*qf))
             nf.write(c_bytes)
 
     print(f'Compressed file saved at {new_file}')
@@ -165,6 +216,10 @@ elif mode == '-d':
     r = []
     g = []
     b = []
+    
+    r_dc = 0
+    g_dc = 0
+    b_dc = 0
 
     width = 0
     height = 0
@@ -172,10 +227,12 @@ elif mode == '-d':
 
     new_file = file.split('.')[0] + '.bmp'
 
+    file_size = os.path.getsize(file)
+
     with open(file, 'rb') as of:
         filetype = of.read(4).decode('utf-8')
         if filetype != 'IMGX':
-            print('[Error] File is not a valid .IMGX file')
+            print('[Error] File is not a valid .imgx file')
             exit(1)
 
         width = of.read(3)
@@ -188,6 +245,14 @@ elif mode == '-d':
         total_freqs = of.read(3)
         total_freqs = int.from_bytes(total_freqs, byteorder='little', signed=False)
 
+        r_qf = of.read(4)
+        g_qf = of.read(4)
+        b_qf = of.read(4)
+        
+        r_qf = struct.unpack('<f', r_qf)[0]
+        g_qf = struct.unpack('<f', g_qf)[0]
+        b_qf = struct.unpack('<f', b_qf)[0]
+
         p_W = 2**math.ceil(math.log(width, 2)) 
         p_H = total_freqs//p_W
 
@@ -195,12 +260,23 @@ elif mode == '-d':
         g_freq = np.zeros((p_H, p_W), dtype=complex)
         b_freq = np.zeros((p_H, p_W), dtype=complex)
 
-        vals_n = math.ceil(total_freqs * TOP_PERCENT)
+        dcb = of.read(24) 
+        dc = struct.unpack('<ffffff', dcb)
+
+        r_dc = complex(dc[0], dc[1])
+        g_dc = complex(dc[2], dc[3])
+        b_dc = complex(dc[4], dc[5])
+
+        # 7 - number of bytes per coefficient (3 for index, 4 for data)
+        # 3 - number of channels
+        vals_n = (file_size - 4 - 3 - 3 - 3 - 4 - 4 - 4 - 24)//7//3
 
         print(f'[Init] File: {file}, width: {width}, height: {height}')
         print(f'[Decompress] Total frequencies: {total_freqs}')
 
         for j in range(3):
+            print(f'[Decompress] Reading channel number {j}')
+
             for i in range(vals_n):
                 idx = of.read(3)
                 idx = int.from_bytes(idx, byteorder='little', signed=False)
@@ -208,16 +284,41 @@ elif mode == '-d':
                 row_idx = idx//p_W
                 col_idx = idx % p_W
 
+                conj_row_idx = (p_H - row_idx) % p_H
+                conj_col_idx = (p_W - col_idx) % p_W
+
                 val = of.read(4)
                 val = struct.unpack('<hh', val)
-                val = complex(val[0]*QUANT, val[1]*QUANT)
 
                 if j == 0:
+                    val = complex(val[0]/r_qf, val[1]/r_qf)
+
                     r_freq[row_idx, col_idx] = val
+
+                    if r_freq[conj_row_idx, conj_col_idx] == 0:
+                        r_freq[conj_row_idx, conj_col_idx] = val.conjugate()
                 elif j == 1:
+                    val = complex(val[0]/g_qf, val[1]/g_qf)
+
                     g_freq[row_idx, col_idx] = val
+
+                    if g_freq[conj_row_idx, conj_col_idx] == 0:
+                        g_freq[conj_row_idx, conj_col_idx] = val.conjugate()
                 else:
+                    val = complex(val[0]/b_qf, val[1]/b_qf)
+
                     b_freq[row_idx, col_idx] = val
+
+                    if b_freq[conj_row_idx, conj_col_idx] == 0:
+                        b_freq[conj_row_idx, conj_col_idx] = val.conjugate()
+
+    r_freq[0, 0] = r_dc
+    g_freq[0, 0] = g_dc
+    b_freq[0, 0] = b_dc
+
+    print(f'[Decompress] red DC term magnitude: {np.abs(r_freq[0, 0])}')
+    print(f'[Decompress] green DC term magnitude: {np.abs(g_freq[0, 0])}')
+    print(f'[Decompress] blue DC term magnitude: {np.abs(b_freq[0, 0])}')
 
     print('[Decompress] Calculating for R channel')
     r_decalc = fft2d(r_freq, True)
