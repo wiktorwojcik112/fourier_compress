@@ -6,23 +6,30 @@ import sys
 import struct
 
 # Compression rate. It's the percent of the top frequencies that will be saved.
-TOP_PERCENT = 0.7
+TOP_PERCENT = 0.1
+QUANT = 32767 
 
-def fft(a: list[complex], should_invert: bool, first=True):
+def pad2d(a):
+    H, W = a.shape
+
+    p_H = 2**math.ceil(math.log(H, 2))
+    p_W = 2**math.ceil(math.log(W, 2))
+    
+    padded = np.pad(a, ((0, p_H - H), (0, p_W - W)), 'constant')
+
+    return padded, p_H, p_W
+
+
+def fft(a: list[complex], should_invert: bool):
+    # We assume that it's already padded
     n = len(a)
     if n == 1:
         return a
 
-    # First, we make sure that a's length is a power of two.
-    if not (n > 0 and (n & (n - 1)) == 0) and first:
-        p = 2**math.ceil(math.log(n, 2))
-        while len(a) < p:
-            a.append(0)
-
     n = len(a)
 
-    a0 = fft(a[0::2], should_invert, False) 
-    a1 = fft(a[1::2], should_invert, False)
+    a0 = fft(a[0::2], should_invert) 
+    a1 = fft(a[1::2], should_invert)
 
     ang = 2 * math.pi / n * (1 if should_invert else -1)
     w = 1
@@ -42,6 +49,28 @@ def fft(a: list[complex], should_invert: bool, first=True):
         w *= wn
 
     return result
+
+def fft2d(channel_2d, should_invert):
+    H, W = channel_2d.shape
+
+    result_rows = []
+    for i in range(H):
+        result_row = fft(list(channel_2d[i, :]), should_invert)
+        result_rows.append(result_row)
+
+    intermediate_array = np.array(result_rows)
+
+    result_cols = []
+    intermediate_transposed = intermediate_array.T
+
+    for j in range(W):
+        result_col = fft(list(intermediate_transposed[j, :]), should_invert)
+        result_cols.append(result_col)
+
+    freqs_array = np.array(result_cols).T
+
+    return freqs_array
+
 
 if len(sys.argv) != 3:
     print('compress.py <mode> <file>')
@@ -65,20 +94,22 @@ if mode == '-c':
     print(f'[Init] File: {file}, width: {width}, height: {height}')
     print(f'[Compress] {TOP_PERCENT * 100}% of top frequencies will be kept')
 
-    r, g, b = np.split(img_arr, 3, axis=2)
-
-    r = list(r.flatten())
-    g = list(g.flatten())
-    b = list(b.flatten())
+    r_2d, p_H, p_W = pad2d(img_arr[:, :, 0].astype(complex))
+    g_2d, _, _ = pad2d(img_arr[:, :, 1].astype(complex))
+    b_2d, _, _ = pad2d(img_arr[:, :, 2].astype(complex))
 
     print('[Compress] Calculating for R channel')
-    r = fft(r, False)
+    r_freq = fft2d(r_2d, False)
     print('[Compress] Calculating for G channel')
-    g = fft(g, False)
+    g_freq = fft2d(g_2d, False)
     print('[Compress] Calculating for B channel')
-    b = fft(b, False)
+    b_freq = fft2d(b_2d, False)
 
-    total_freqs = len(r)
+    r = r_freq.flatten()
+    g = g_freq.flatten()
+    b = b_freq.flatten()
+
+    total_freqs = p_H * p_W
     kept_freqs = math.ceil(total_freqs * TOP_PERCENT)
 
     r_kept = []
@@ -125,7 +156,7 @@ if mode == '-c':
 
         for i, c in r_kept + g_kept + b_kept:
             nf.write(i.to_bytes(3, byteorder='little', signed=False))
-            c_bytes = struct.pack('<ff', c.real, c.imag)
+            c_bytes = struct.pack('<hh', int(c.real/QUANT), int(c.imag/QUANT))
             nf.write(c_bytes)
 
     print(f'Compressed file saved at {new_file}')
@@ -157,10 +188,12 @@ elif mode == '-d':
         total_freqs = of.read(3)
         total_freqs = int.from_bytes(total_freqs, byteorder='little', signed=False)
 
-        r = [0 for i in range(total_freqs)]
-        g = [0 for i in range(total_freqs)]
-        b = [0 for i in range(total_freqs)]
+        p_W = 2**math.ceil(math.log(width, 2)) 
+        p_H = total_freqs//p_W
 
+        r_freq = np.zeros((p_H, p_W), dtype=complex)
+        g_freq = np.zeros((p_H, p_W), dtype=complex)
+        b_freq = np.zeros((p_H, p_W), dtype=complex)
 
         vals_n = math.ceil(total_freqs * TOP_PERCENT)
 
@@ -171,23 +204,31 @@ elif mode == '-d':
             for i in range(vals_n):
                 idx = of.read(3)
                 idx = int.from_bytes(idx, byteorder='little', signed=False)
-                val = of.read(8)
-                val = struct.unpack('<ff', val)
-                val = complex(val[0], val[1])
+
+                row_idx = idx//p_W
+                col_idx = idx % p_W
+
+                val = of.read(4)
+                val = struct.unpack('<hh', val)
+                val = complex(val[0]*QUANT, val[1]*QUANT)
 
                 if j == 0:
-                    r[idx] = val
+                    r_freq[row_idx, col_idx] = val
                 elif j == 1:
-                    g[idx] = val
+                    g_freq[row_idx, col_idx] = val
                 else:
-                    b[idx] = val
+                    b_freq[row_idx, col_idx] = val
 
     print('[Decompress] Calculating for R channel')
-    r = fft(r, True)[:original_size]
+    r_decalc = fft2d(r_freq, True)
     print('[Decompress] Calculating for G channel')
-    g = fft(g, True)[:original_size]
+    g_decalc = fft2d(g_freq, True)
     print('[Decompress] Calculating for B channel')
-    b = fft(b, True)[:original_size]
+    b_decalc = fft2d(b_freq, True)
+
+    r = r_decalc[:height, :width]
+    g = g_decalc[:height, :width]
+    b = b_decalc[:height, :width]
 
     r = np.clip(np.real(np.array(r)), 0, 255).astype(np.uint8).reshape((height, width))
     g = np.clip(np.real(np.array(g)), 0, 255).astype(np.uint8).reshape((height, width))
